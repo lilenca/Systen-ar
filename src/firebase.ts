@@ -48,6 +48,21 @@ export async function signOut(): Promise<void> {
   await firebaseSignOut(firebaseAuth)
 }
 
+export async function loadSalesTotalsPinHash(): Promise<string | null> {
+  if (!firestore) throw new Error('Firebase no está configurado.')
+  const snapshot = await getDoc(doc(firestore, 'configuracion', 'ventasTotales'))
+  const pinHash = snapshot.data()?.pinHash
+  return typeof pinHash === 'string' ? pinHash : null
+}
+
+export async function saveSalesTotalsPinHash(pinHash: string): Promise<void> {
+  if (!firestore) throw new Error('Firebase no está configurado.')
+  await setDoc(doc(firestore, 'configuracion', 'ventasTotales'), {
+    pinHash,
+    updatedAt: new Date().toISOString(),
+  }, { merge: true })
+}
+
 export type CashWithdrawal = {
   id: string
   amount: number

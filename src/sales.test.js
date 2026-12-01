@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildCashCloseSummary, buildCashReconciliation, buildSalesSummary, defaultProducts, getLocalDateKey, getSaleBalance, getSaleDescription, getSaleItemCount, getSalePaidAmount, getSaleTotal } from './sales.js';
+import { buildCashCloseSummary, buildCashReconciliation, buildMonthlySellerSummary, buildSalesSummary, defaultProducts, getLocalDateKey, getSaleBalance, getSaleDescription, getSaleItemCount, getSalePaidAmount, getSaleTotal } from './sales.js';
 
 test('sale products include the requested items without stock tracking', () => {
   assert.equal(defaultProducts.find((product) => product.id === 'tintoreria')?.name, 'Tintorería');
@@ -24,6 +24,37 @@ test('summarize daily sales by revenue and number of products sold', () => {
     totalItems: 3,
     todaySales: 2,
   });
+});
+
+test('summarizes monthly sale and contract totals by seller, including legacy records', () => {
+  const summary = buildMonthlySellerSummary([
+    { id: 'junior-sale', seller: 'JUNIOR', totalAmount: 120000, soldAt: '2026-09-29T09:00:00.000Z' },
+    { id: 'rodrigo-sale', seller: 'RODRIGO', items: [{ quantity: 2, unitPrice: 50000 }], soldAt: '2026-09-15T10:00:00.000Z' },
+    { id: 'legacy-sale', totalAmount: 25000, soldAt: '2026-09-01T10:00:00.000Z' },
+    { id: 'other-month', seller: 'ENRIQUE', totalAmount: 999000, soldAt: '2026-10-01T12:00:00.000Z' },
+  ], [
+    { id: 'enrique-contract', seller: 'ENRIQUE', tenant: 'Marta', contractNumber: 8, articles: ['Traje'], totalValue: '300000', depositValue: '50000', createdAt: '2026-09-20T10:00:00.000Z' },
+    { id: 'legacy-contract', tenant: 'Luis', contractNumber: 9, totalValue: '150000', createdAt: '2026-09-01T09:00:00.000Z' },
+    { id: 'other-month-contract', seller: 'JUNIOR', totalValue: '800000', createdAt: '2026-10-01T12:00:00.000Z' },
+  ], '2026-09');
+
+  assert.equal(summary.totalRevenue, 695000);
+  assert.equal(summary.totalSales, 3);
+  assert.equal(summary.totalContracts, 2);
+  assert.equal(summary.totalRecords, 5);
+  assert.deepEqual(summary.totalsBySeller, {
+    JUNIOR: { total: 120000, salesTotal: 120000, contractsTotal: 0, salesCount: 1, contractsCount: 0 },
+    RODRIGO: { total: 100000, salesTotal: 100000, contractsTotal: 0, salesCount: 1, contractsCount: 0 },
+    ENRIQUE: { total: 300000, salesTotal: 0, contractsTotal: 300000, salesCount: 0, contractsCount: 1 },
+    'Sin vendedor registrado': { total: 175000, salesTotal: 25000, contractsTotal: 150000, salesCount: 1, contractsCount: 1 },
+  });
+  assert.deepEqual(summary.entries.map((entry) => entry.kind), ['Venta', 'Contrato', 'Venta', 'Venta', 'Contrato']);
+  assert.deepEqual(summary.dailyTotals, [
+    { dateKey: '2026-09-29', salesCount: 1, salesTotal: 120000, contractsCount: 0, contractsTotal: 0, total: 120000 },
+    { dateKey: '2026-09-20', salesCount: 0, salesTotal: 0, contractsCount: 1, contractsTotal: 300000, total: 300000 },
+    { dateKey: '2026-09-15', salesCount: 1, salesTotal: 100000, contractsCount: 0, contractsTotal: 0, total: 100000 },
+    { dateKey: '2026-09-01', salesCount: 1, salesTotal: 25000, contractsCount: 1, contractsTotal: 150000, total: 175000 },
+  ]);
 });
 
 test('reconcile daily sales and contract deposits by payment method and reference', () => {

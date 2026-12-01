@@ -8,6 +8,7 @@ export type SaleProduct = {
 
 export const defaultProducts: SaleProduct[]
 export const paymentMethods: readonly PaymentMethod[]
+export const saleSellers: readonly string[]
 export function getLocalDateKey(value?: Date | string): string
 export type SaleLineItem = {
   id?: string
@@ -18,6 +19,7 @@ export type SaleLineItem = {
 }
 export type SaleRecord = {
   id?: string
+  seller?: string
   productId?: string
   productName?: string
   quantity?: number
@@ -62,6 +64,45 @@ export function buildSalesSummary(sales: Array<{
   totalRevenue: number
   totalItems: number
   todaySales: number
+}
+
+export function buildMonthlySellerSummary(
+  sales: Array<SaleRecord & { customer?: string }>,
+  contracts: Array<{
+    id?: string
+    seller?: string
+    tenant?: string
+    contractNumber?: number
+    articles?: string[]
+    suit?: string
+    totalValue?: string | number
+    createdAt?: string
+  }>,
+  monthKey: string,
+): {
+  entries: Array<{
+    id: string
+    seller: string
+    kind: 'Venta' | 'Contrato'
+    occurredAt: string
+    customer: string
+    reference: string
+    description: string
+    amount: number
+  }>
+  totalsBySeller: Record<string, { total: number; salesTotal: number; contractsTotal: number; salesCount: number; contractsCount: number }>
+  dailyTotals: Array<{
+    dateKey: string
+    salesCount: number
+    salesTotal: number
+    contractsCount: number
+    contractsTotal: number
+    total: number
+  }>
+  totalRevenue: number
+  totalSales: number
+  totalContracts: number
+  totalRecords: number
 }
 
 export function buildCashReconciliation(

@@ -19,6 +19,7 @@ export const defaultProducts = [
 ];
 
 export const paymentMethods = ['Tarjeta de crédito', 'Tarjeta de débito', 'Efectivo', 'Transferencia'];
+export const saleSellers = ['JUNIOR', 'RODRIGO', 'ENRIQUE'];
 
 export function getLocalDateKey(value = new Date()) {
   const date = value instanceof Date ? value : new Date(value);
@@ -84,6 +85,12 @@ export function getSaleBalance(sale = {}) {
   return Math.max(0, getSaleTotal(sale) - getSalePaidAmount(sale));
 }
 
+function belongsToMonth(value, monthKey) {
+  if (!value) return false;
+  const date = new Date(value);
+  return !Number.isNaN(date.getTime()) && getLocalDateKey(date).slice(0, 7) === monthKey;
+}
+
 export function buildSalesSummary(sales = [], dateKey = getLocalDateKey(), cashSessionId, sessionNumber = 1) {
   const todaySales = sales.filter((sale) => {
     if (!sale.soldAt) return false;
@@ -97,6 +104,91 @@ export function buildSalesSummary(sales = [], dateKey = getLocalDateKey(), cashS
     totalRevenue,
     totalItems,
     todaySales: todaySales.length,
+  };
+}
+
+export function buildMonthlySellerSummary(sales = [], contracts = [], monthKey) {
+  const monthlySales = sales
+    .filter((sale) => belongsToMonth(sale.soldAt, monthKey));
+  const monthlyContracts = contracts.filter((contract) => belongsToMonth(contract.createdAt, monthKey));
+  const sellerNames = [...saleSellers, 'Sin vendedor registrado'];
+  const totalsBySeller = Object.fromEntries(sellerNames.map((seller) => [seller, {
+    total: 0,
+    salesTotal: 0,
+    contractsTotal: 0,
+    salesCount: 0,
+    contractsCount: 0,
+  }]));
+  const entries = [
+    ...monthlySales.map((sale) => ({
+      id: `sale-${sale.id || sale.soldAt}`,
+      seller: saleSellers.includes(sale.seller) ? sale.seller : 'Sin vendedor registrado',
+      kind: 'Venta',
+      occurredAt: sale.soldAt,
+      customer: sale.customer || 'Venta directa',
+      reference: sale.receiptNumber || `REC-${String(sale.id || '').slice(0, 8).toUpperCase()}`,
+      description: getSaleDescription(sale),
+      amount: getSaleTotal(sale),
+    })),
+    ...monthlyContracts.map((contract) => ({
+      id: `contract-${contract.id || contract.createdAt}`,
+      seller: saleSellers.includes(contract.seller) ? contract.seller : 'Sin vendedor registrado',
+      kind: 'Contrato',
+      occurredAt: contract.createdAt,
+      customer: contract.tenant || 'Cliente sin nombre',
+      reference: `CONTRATO N° ${String(contract.contractNumber || '').padStart(7, '0')}`,
+      description: Array.isArray(contract.articles) && contract.articles.length > 0
+        ? contract.articles.join(', ')
+        : contract.suit || 'Alquiler',
+      amount: parseAmount(contract.totalValue),
+    })),
+  ].sort((first, second) => second.occurredAt.localeCompare(first.occurredAt));
+  for (const sale of monthlySales) {
+    const seller = saleSellers.includes(sale.seller) ? sale.seller : 'Sin vendedor registrado';
+    const amount = getSaleTotal(sale);
+    totalsBySeller[seller].total += amount;
+    totalsBySeller[seller].salesTotal += amount;
+    totalsBySeller[seller].salesCount += 1;
+  }
+  for (const contract of monthlyContracts) {
+    const seller = saleSellers.includes(contract.seller) ? contract.seller : 'Sin vendedor registrado';
+    const amount = parseAmount(contract.totalValue);
+    totalsBySeller[seller].total += amount;
+    totalsBySeller[seller].contractsTotal += amount;
+    totalsBySeller[seller].contractsCount += 1;
+  }
+  const dailyTotals = new Map();
+  for (const entry of entries) {
+    const dateKey = getLocalDateKey(entry.occurredAt);
+    if (!dailyTotals.has(dateKey)) {
+      dailyTotals.set(dateKey, {
+        dateKey,
+        salesCount: 0,
+        salesTotal: 0,
+        contractsCount: 0,
+        contractsTotal: 0,
+        total: 0,
+      });
+    }
+    const day = dailyTotals.get(dateKey);
+    if (entry.kind === 'Venta') {
+      day.salesCount += 1;
+      day.salesTotal += entry.amount;
+    } else {
+      day.contractsCount += 1;
+      day.contractsTotal += entry.amount;
+    }
+    day.total += entry.amount;
+  }
+
+  return {
+    entries,
+    totalsBySeller,
+    dailyTotals: [...dailyTotals.values()],
+    totalRevenue: entries.reduce((total, entry) => total + entry.amount, 0),
+    totalSales: monthlySales.length,
+    totalContracts: monthlyContracts.length,
+    totalRecords: entries.length,
   };
 }
 

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
-import { closeDailyCashSession, firebaseEnabled, findClientByDocument, loadBusinessData, loadDailyCashSession, observeAuthentication, openDailyCashSession, recordCashWithdrawal, recordSalePaymentToFirestore, saveContractToFirestore, saveSaleToFirestore, signIn, signOut, renameClientInFirestore, type CashWithdrawal, type DailyCashSession } from './firebase'
+import { closeDailyCashSession, firebaseEnabled, findClientByDocument, loadBusinessData, loadDailyCashSession, loadSalesTotalsPinHash, observeAuthentication, openDailyCashSession, recordCashWithdrawal, recordSalePaymentToFirestore, saveContractToFirestore, saveSaleToFirestore, saveSalesTotalsPinHash, signIn, signOut, renameClientInFirestore, type CashWithdrawal, type DailyCashSession } from './firebase'
 import { filterContracts, summarizeContracts } from './contractInsights.js'
-import { buildCashCloseSummary, buildCashReconciliation, defaultProducts, getLocalDateKey, getSaleBalance, getSaleDescription, getSalePaidAmount, getSaleTotal, paymentMethods, type SalePayment, type SaleProduct } from './sales.js'
+import { buildCashCloseSummary, buildCashReconciliation, buildMonthlySellerSummary, defaultProducts, getLocalDateKey, getSaleBalance, getSaleDescription, getSalePaidAmount, getSaleTotal, paymentMethods, saleSellers, type SalePayment, type SaleProduct } from './sales.js'
 import { formatGuaraniDifference, parseAmount, roundAmount } from './money.js'
 import loginBackground from './assets/login-background.jpg'
 import contractLetterhead from './assets/membrete-contrato.png'
@@ -75,6 +75,7 @@ const lockMessage = (until: number) => `Demasiados intentos fallidos. Intenta de
 
 type Contract = {
   id: string
+  seller: string
   contractNumber: number
   cashSessionId?: string
   tenant: string
@@ -97,7 +98,7 @@ type Contract = {
   createdAt: string
 }
 
-type ContractForm = Omit<Contract, 'id' | 'contractNumber' | 'createdAt'> & { contractNumber?: number }
+type ContractForm = Omit<Contract, 'id' | 'contractNumber' | 'createdAt'> & { contractNumber?: number; seller: string }
 type SaleLineItem = {
   id: string
   productId: string
@@ -107,6 +108,7 @@ type SaleLineItem = {
 }
 type Sale = {
   id: string
+  seller?: string
   productId: string
   productName: string
   quantity: number
@@ -124,6 +126,7 @@ type Sale = {
   payments?: SalePayment[]
 }
 type SaleForm = {
+  seller: string
   productId: string
   quantity: number
   unitPrice: string
@@ -146,11 +149,16 @@ type RegisteredClient = {
 const catalog = ['Traje', 'Camisa', 'Camisa blanca', 'Camisa celeste', 'Camisa rosa', 'Pantalón solo', 'Corbata', 'Zapato', 'Cinto', 'Chaleco', 'Tirantes', 'Gemelos', 'Sujeta-corbata']
 const garmentSizes = ['40', '42', '44', '46', '48', '50', '52', '54', '56', '58', '60', '62', 'Talle niño', 'Talle especial']
 const emptyContract: ContractForm = {
-  tenant: '', address: '', document: '', phone: '', startDate: '', endDate: '',
+  seller: '', tenant: '', address: '', document: '', phone: '', startDate: '', endDate: '',
   articles: [], articlePrices: {}, suit: '', size: '', color: '', totalValue: '', depositValue: '', notes: '',
   depositPaymentMethod: 'Efectivo', promissoryNote: true, restrictions: '',
 }
-const saleDefaultForm: SaleForm = { productId: defaultProducts[0]?.id || '', quantity: 1, unitPrice: String(defaultProducts[0]?.price || 0), customerDocument: '', customer: '', customerPhone: '', customerAddress: '', paymentMethod: 'Efectivo' }
+const saleDefaultForm: SaleForm = { seller: '', productId: defaultProducts[0]?.id || '', quantity: 1, unitPrice: String(defaultProducts[0]?.price || 0), customerDocument: '', customer: '', customerPhone: '', customerAddress: '', paymentMethod: 'Efectivo' }
+
+async function hashSalesTotalsPin(pin: string) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(pin))
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('')
+}
 
 function formatTime24(value?: string) {
   if (!value) return '--:--'
@@ -172,6 +180,8 @@ function App() {
   const [loginError, setLoginError] = useState('')
   const [saveError, setSaveError] = useState('')
   const [pdfError, setPdfError] = useState('')
+  const [monthlyPdfError, setMonthlyPdfError] = useState('')
+  const [isGeneratingMonthlyPdf, setIsGeneratingMonthlyPdf] = useState(false)
   const [businessDataStatus, setBusinessDataStatus] = useState<'loading' | 'ready' | 'error'>(firebaseEnabled ? 'loading' : 'ready')
   const [businessDataError, setBusinessDataError] = useState('')
   const [cashError, setCashError] = useState('')
@@ -205,7 +215,7 @@ function App() {
   const [pdfPagesReady, setPdfPagesReady] = useState(false)
   const [newArticle, setNewArticle] = useState('')
   const [printedContractNumber, setPrintedContractNumber] = useState<number | null>(null)
-  const [view, setViewState] = useState<'home' | 'form' | 'review' | 'history' | 'cash' | 'sales' | 'collections' | 'clients'>('home')
+  const [view, setViewState] = useState<'home' | 'form' | 'review' | 'history' | 'cash' | 'sales' | 'salesTotals' | 'collections' | 'clients'>('home')
   const [isPageLoading, setIsPageLoading] = useState(false)
   const [step, setStep] = useState(1)
   const [form, setForm] = useState<ContractForm>(emptyContract)
@@ -234,6 +244,14 @@ function App() {
   })
   const [saleForm, setSaleForm] = useState<SaleForm>(saleDefaultForm)
   const [saleCart, setSaleCart] = useState<SaleLineItem[]>([])
+  const [salesTotalsMonth, setSalesTotalsMonth] = useState(() => getLocalDateKey().slice(0, 7))
+  const [salesTotalsSellerFilter, setSalesTotalsSellerFilter] = useState('Todos')
+  const [salesTotalsAccessStatus, setSalesTotalsAccessStatus] = useState<'closed' | 'loading' | 'setup' | 'locked' | 'unlocked' | 'error'>('closed')
+  const [salesTotalsPinHash, setSalesTotalsPinHash] = useState<string | null>(null)
+  const [salesTotalsPin, setSalesTotalsPin] = useState('')
+  const [salesTotalsPinConfirmation, setSalesTotalsPinConfirmation] = useState('')
+  const [salesTotalsPinError, setSalesTotalsPinError] = useState('')
+  const [isChangingSalesTotalsPin, setIsChangingSalesTotalsPin] = useState(false)
   const saleCartTotal = saleCart.reduce((total, item) => total + item.quantity * item.unitPrice, 0)
 
   useEffect(() => {
@@ -257,6 +275,11 @@ function App() {
     (authenticated) => {
       setIsAuthenticated(authenticated)
       setIsAuthLoading(false)
+      if (!authenticated) {
+        setSalesTotalsAccessStatus('closed')
+        setSalesTotalsPin('')
+        setSalesTotalsPinConfirmation('')
+      }
     },
     (error) => {
       setIsAuthenticated(false)
@@ -349,6 +372,11 @@ function App() {
     const searchText = `${sale.receiptNumber || ''} ${paymentReceipts} ${sale.id} ${sale.customer} ${sale.customerDocument} ${getSaleDescription(sale)}`.toLocaleLowerCase('es')
     return searchText.includes(normalizedCollectionSearch)
   }), [sales, normalizedCollectionSearch])
+  const salesTotalsSummary = useMemo(() => buildMonthlySellerSummary(sales, contracts, salesTotalsMonth), [sales, contracts, salesTotalsMonth])
+  const filteredMonthlyEntries = useMemo(() => salesTotalsSummary.entries.filter((entry) => (
+    salesTotalsSellerFilter === 'Todos'
+    || entry.seller === salesTotalsSellerFilter
+  )), [salesTotalsSellerFilter, salesTotalsSummary.entries])
   const cashReconciliation = useMemo(() => buildCashReconciliation(sales, contracts, dailyCashSession?.dateKey || cashDateKey, dailyCashSession?.id, dailyCashSession?.sessionNumber), [sales, contracts, cashDateKey, dailyCashSession?.dateKey, dailyCashSession?.id, dailyCashSession?.sessionNumber])
   const cashWithdrawals = dailyCashSession?.withdrawals || []
   const totalCashWithdrawals = useMemo(() => cashWithdrawals.reduce((total, withdrawal) => total + Number(withdrawal.amount || 0), 0), [cashWithdrawals])
@@ -361,6 +389,11 @@ function App() {
 
   const navigateTo = (nextView: typeof view) => {
     if (nextView === view || isPageLoading) return
+    if (nextView !== 'salesTotals') {
+      setSalesTotalsAccessStatus('closed')
+      setSalesTotalsPin('')
+      setSalesTotalsPinConfirmation('')
+    }
     if (navigationTimer.current) window.clearTimeout(navigationTimer.current)
     setIsPageLoading(true)
     navigationTimer.current = window.setTimeout(() => {
@@ -369,6 +402,59 @@ function App() {
     }, 200)
   }
   const setView = navigateTo
+
+  const openSalesTotals = async () => {
+    setSalesTotalsAccessStatus('loading')
+    setSalesTotalsPinError('')
+    setSalesTotalsPin('')
+    setSalesTotalsPinConfirmation('')
+    setIsChangingSalesTotalsPin(false)
+    try {
+      const pinHash = await loadSalesTotalsPinHash()
+      setSalesTotalsPinHash(pinHash)
+      setSalesTotalsAccessStatus(pinHash ? 'locked' : 'setup')
+    } catch (error) {
+      setSalesTotalsAccessStatus('error')
+      setSalesTotalsPinError(error instanceof Error ? error.message : 'No se pudo consultar la configuración del código.')
+    }
+    navigateTo('salesTotals')
+  }
+
+  const handleSalesTotalsPinSubmit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    setSalesTotalsPinError('')
+    if (!/^\d{4,8}$/.test(salesTotalsPin)) {
+      setSalesTotalsPinError('El código debe tener entre 4 y 8 números.')
+      return
+    }
+
+    try {
+      const pinHash = await hashSalesTotalsPin(salesTotalsPin)
+      if (salesTotalsAccessStatus === 'setup') {
+        if (salesTotalsPin !== salesTotalsPinConfirmation) {
+          setSalesTotalsPinError('Los códigos no coinciden.')
+          return
+        }
+        await saveSalesTotalsPinHash(pinHash)
+        setSalesTotalsPinHash(pinHash)
+        setSalesTotalsAccessStatus('unlocked')
+        setIsChangingSalesTotalsPin(false)
+        setSalesTotalsPin('')
+        setSalesTotalsPinConfirmation('')
+        return
+      }
+
+      if (pinHash !== salesTotalsPinHash) {
+        setSalesTotalsPinError('El código no es correcto.')
+        setSalesTotalsPin('')
+        return
+      }
+      setSalesTotalsAccessStatus('unlocked')
+      setSalesTotalsPin('')
+    } catch (error) {
+      setSalesTotalsPinError(error instanceof Error ? error.message : 'No se pudo guardar o verificar el código.')
+    }
+  }
 
   useEffect(() => {
     return () => {
@@ -739,6 +825,229 @@ function App() {
 
     pdf.save(`cierre-caja-${cashDateKey}-caja-${session.sessionNumber}.pdf`)
   }
+  const downloadMonthlySalesReport = async () => {
+    setMonthlyPdfError('')
+    setIsGeneratingMonthlyPdf(true)
+    try {
+      const { jsPDF } = await import('jspdf')
+      const pdf = new jsPDF({ format: 'a4', unit: 'mm' })
+      const left = 14
+      const right = 196
+      const width = right - left
+      const gold = [214, 173, 104] as const
+      const ink = [35, 29, 25] as const
+      const muted = [112, 103, 93] as const
+      const monthLabel = new Intl.DateTimeFormat('es-PY', { month: 'long', year: 'numeric' })
+        .format(new Date(`${salesTotalsMonth}-01T12:00:00`)).toUpperCase()
+      let y = 0
+
+      const drawBrandHeader = (continued = false) => {
+        pdf.setFillColor(...ink)
+        pdf.roundedRect(left, 12, width, 34, 2, 2, 'F')
+        pdf.setFillColor(...gold)
+        pdf.roundedRect(left + 7, 18, 22, 22, 1.5, 1.5, 'F')
+        pdf.setTextColor(...ink)
+        pdf.setFont('helvetica', 'bold')
+        pdf.setFontSize(12)
+        pdf.text('SV', left + 18, 31.5, { align: 'center' })
+        pdf.setTextColor(248, 239, 222)
+        pdf.setFontSize(13)
+        pdf.text('SASTRERÍA VLADIMIR', left + 36, 24)
+        pdf.setFontSize(8)
+        pdf.text(`RESUMEN MENSUAL · ${continued ? 'CONTINUACIÓN' : 'VENTAS Y CONTRATOS'}`, left + 36, 32)
+        pdf.setTextColor(...gold)
+        pdf.setFontSize(8)
+        pdf.text(monthLabel, right - 7, 39, { align: 'right' })
+        pdf.setTextColor(...ink)
+      }
+
+      const addNextPage = (section?: string) => {
+        pdf.addPage()
+        drawBrandHeader(true)
+        y = 55
+        if (section) {
+          pdf.setFont('helvetica', 'bold')
+          pdf.setFontSize(9)
+          pdf.setTextColor(...ink)
+          pdf.text(section, left, y)
+          y += 7
+        }
+      }
+
+      const drawDailyTableHeader = () => {
+        pdf.setFillColor(...ink)
+        pdf.rect(left, y, width, 8, 'F')
+        pdf.setFont('helvetica', 'bold')
+        pdf.setFontSize(6)
+        pdf.setTextColor(255, 255, 255)
+        pdf.text('FECHA', left + 3, y + 5.3)
+        pdf.text('# VENTAS', left + 58, y + 5.3, { align: 'right' })
+        pdf.text('IMP. VENTAS', left + 94, y + 5.3, { align: 'right' })
+        pdf.text('# CONTRATOS', left + 122, y + 5.3, { align: 'right' })
+        pdf.text('IMP. CONTRATOS', left + 158, y + 5.3, { align: 'right' })
+        pdf.text('TOTAL', right - 3, y + 5.3, { align: 'right' })
+        pdf.setTextColor(...ink)
+        y += 8
+      }
+
+      drawBrandHeader()
+      y = 53
+      const salesAmount = salesTotalsSummary.dailyTotals.reduce((total, day) => total + day.salesTotal, 0)
+      const contractsAmount = salesTotalsSummary.dailyTotals.reduce((total, day) => total + day.contractsTotal, 0)
+      const summaryCards = [
+        ['VENTAS', `${salesTotalsSummary.totalSales} · ${guarani(salesAmount)}`],
+        ['CONTRATOS', `${salesTotalsSummary.totalContracts} · ${guarani(contractsAmount)}`],
+        ['TOTAL DEL MES', guarani(salesTotalsSummary.totalRevenue)],
+      ]
+      const cardGap = 3
+      const cardWidth = (width - cardGap * 2) / 3
+      summaryCards.forEach(([label, value], index) => {
+        const x = left + index * (cardWidth + cardGap)
+        pdf.setFillColor(247, 243, 235)
+        pdf.setDrawColor(226, 216, 201)
+        pdf.roundedRect(x, y, cardWidth, 20, 1.2, 1.2, 'FD')
+        pdf.setFont('helvetica', 'normal')
+        pdf.setTextColor(...muted)
+        pdf.setFontSize(6.5)
+        pdf.text(label, x + 3, y + 6)
+        pdf.setFont('helvetica', 'bold')
+        pdf.setTextColor(...ink)
+        pdf.setFontSize(8)
+        pdf.text(value, x + 3, y + 14)
+      })
+      y += 28
+
+      pdf.setFont('helvetica', 'bold')
+      pdf.setFontSize(9)
+      pdf.text('TOTALES POR VENDEDOR', left, y)
+      y += 4
+      pdf.setFillColor(...ink)
+      pdf.rect(left, y, width, 8, 'F')
+      pdf.setFontSize(6.5)
+      pdf.setTextColor(255, 255, 255)
+      pdf.text('VENDEDOR', left + 3, y + 5.3)
+      pdf.text('IMPORTE DE VENTAS', left + 112, y + 5.3, { align: 'right' })
+      pdf.text('IMPORTE DE CONTRATOS', left + 157, y + 5.3, { align: 'right' })
+      pdf.text('TOTAL', right - 3, y + 5.3, { align: 'right' })
+      pdf.setTextColor(...ink)
+      y += 8
+
+      Object.entries(salesTotalsSummary.totalsBySeller).forEach(([seller, sellerSummary], index) => {
+        if (y + 10 > 278) addNextPage('TOTALES POR VENDEDOR · CONTINUACIÓN')
+        pdf.setFillColor(index % 2 === 0 ? 250 : 255, index % 2 === 0 ? 248 : 255, index % 2 === 0 ? 244 : 255)
+        pdf.rect(left, y, width, 10, 'F')
+        pdf.setFont('helvetica', 'bold')
+        pdf.setFontSize(7)
+        pdf.text(seller, left + 3, y + 4)
+        pdf.setFont('helvetica', 'normal')
+        pdf.setFontSize(6)
+        pdf.setTextColor(...muted)
+        pdf.text(`${sellerSummary.salesCount} ventas · ${sellerSummary.contractsCount} contratos`, left + 3, y + 8)
+        pdf.setFont('helvetica', 'normal')
+        pdf.setFontSize(7)
+        pdf.setTextColor(...ink)
+        pdf.text(guarani(sellerSummary.salesTotal), left + 112, y + 6.5, { align: 'right' })
+        pdf.text(guarani(sellerSummary.contractsTotal), left + 157, y + 6.5, { align: 'right' })
+        pdf.setFont('helvetica', 'bold')
+        pdf.text(guarani(sellerSummary.total), right - 3, y + 6.5, { align: 'right' })
+        y += 10
+      })
+
+      y += 8
+      if (y + 18 > 278) addNextPage('RESUMEN POR DÍA')
+      pdf.setFont('helvetica', 'bold')
+      pdf.setFontSize(9)
+      pdf.setTextColor(...ink)
+      pdf.text('RESUMEN POR DÍA', left, y)
+      y += 4
+      drawDailyTableHeader()
+      salesTotalsSummary.dailyTotals.forEach((day, index) => {
+        if (y + 7.5 > 278) {
+          addNextPage('RESUMEN POR DÍA · CONTINUACIÓN')
+          drawDailyTableHeader()
+        }
+        pdf.setFillColor(index % 2 === 0 ? 250 : 255, index % 2 === 0 ? 248 : 255, index % 2 === 0 ? 244 : 255)
+        pdf.rect(left, y, width, 7.5, 'F')
+        pdf.setFont('helvetica', 'normal')
+        pdf.setFontSize(6.5)
+        pdf.text(isoToDisplayDate(day.dateKey), left + 3, y + 5)
+        pdf.text(String(day.salesCount), left + 58, y + 5, { align: 'right' })
+        pdf.text(guarani(day.salesTotal), left + 94, y + 5, { align: 'right' })
+        pdf.text(String(day.contractsCount), left + 122, y + 5, { align: 'right' })
+        pdf.text(guarani(day.contractsTotal), left + 158, y + 5, { align: 'right' })
+        pdf.setFont('helvetica', 'bold')
+        pdf.text(guarani(day.total), right - 3, y + 5, { align: 'right' })
+        y += 7.5
+      })
+
+      y += 10
+      if (y + 10 > 278) addNextPage('DETALLE DE OPERACIONES')
+      pdf.setFont('helvetica', 'bold')
+      pdf.setFontSize(9)
+      pdf.setTextColor(...ink)
+      pdf.text('DETALLE DE OPERACIONES', left, y)
+      y += 7
+
+      for (const day of salesTotalsSummary.dailyTotals) {
+        const entries = salesTotalsSummary.entries.filter((entry) => getLocalDateKey(entry.occurredAt) === day.dateKey)
+        if (y + 11 > 278) addNextPage('DETALLE DE OPERACIONES · CONTINUACIÓN')
+        pdf.setFillColor(248, 239, 222)
+        pdf.roundedRect(left, y, width, 8, 1, 1, 'F')
+        pdf.setFont('helvetica', 'bold')
+        pdf.setFontSize(7)
+        pdf.setTextColor(...ink)
+        pdf.text(`${isoToDisplayDate(day.dateKey)} · ${day.salesCount} ventas · ${day.contractsCount} contratos`, left + 3, y + 5.4)
+        pdf.text(guarani(day.total), right - 3, y + 5.4, { align: 'right' })
+        y += 9
+
+        for (const entry of entries) {
+          const detailLines = pdf.splitTextToSize(`${entry.customer || 'Sin cliente'} · ${entry.reference} · ${entry.description}`, width - 48)
+          const rowHeight = Math.max(10, detailLines.length * 3.2 + 5)
+          if (y + rowHeight > 278) {
+            addNextPage(`DETALLE DE OPERACIONES · ${isoToDisplayDate(day.dateKey)}`)
+            pdf.setFillColor(248, 239, 222)
+            pdf.roundedRect(left, y, width, 8, 1, 1, 'F')
+            pdf.setFont('helvetica', 'bold')
+            pdf.setFontSize(7)
+            pdf.setTextColor(...ink)
+            pdf.text(`${isoToDisplayDate(day.dateKey)} · CONTINUACIÓN`, left + 3, y + 5.4)
+            y += 9
+          }
+          pdf.setFont('helvetica', 'bold')
+          pdf.setFontSize(7)
+          pdf.setTextColor(...ink)
+          pdf.text(`${entry.kind.toUpperCase()} · ${entry.seller}`, left + 3, y + 2.5)
+          pdf.text(guarani(entry.amount), right - 3, y + 2.5, { align: 'right' })
+          pdf.setFont('helvetica', 'normal')
+          pdf.setFontSize(6.5)
+          pdf.setTextColor(...muted)
+          pdf.text(detailLines, left + 3, y + 6)
+          pdf.setDrawColor(231, 225, 216)
+          pdf.line(left, y + rowHeight, right, y + rowHeight)
+          y += rowHeight
+        }
+      }
+
+      const pageCount = pdf.getNumberOfPages()
+      for (let page = 1; page <= pageCount; page += 1) {
+        pdf.setPage(page)
+        pdf.setDrawColor(...gold)
+        pdf.setLineWidth(0.4)
+        pdf.line(left, 285, right, 285)
+        pdf.setFont('helvetica', 'normal')
+        pdf.setFontSize(7)
+        pdf.setTextColor(...muted)
+        pdf.text('SASTRERÍA VLADIMIR · VENTAS Y CONTRATOS', left, 290)
+        pdf.text(`PÁGINA ${page} DE ${pageCount}`, right, 290, { align: 'right' })
+      }
+
+      pdf.save(`resumen-ventas-${salesTotalsMonth}.pdf`)
+    } catch (error) {
+      setMonthlyPdfError(error instanceof Error ? error.message : 'No se pudo generar el resumen mensual en PDF.')
+    } finally {
+      setIsGeneratingMonthlyPdf(false)
+    }
+  }
   const handleCloseCash = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     if (!dailyCashSession || cashSessionStatus !== 'open') return
@@ -780,6 +1089,10 @@ function App() {
   const startNew = () => { if (businessDataStatus !== 'ready') return; clientLookupSequence.current += 1; autoFilledClient.current = null; setClientLookupStatus('idle'); setForm(emptyContract); setPrintedContractNumber(null); setActiveContractNumber(contractNumber); setStep(1); navigateTo('form') }
   const saveContract = async (keepReview = false): Promise<Contract | null> => {
     setSaveError('')
+    if (!saleSellers.includes(form.seller)) {
+      setSaveError('Selecciona quién realizó el contrato.')
+      return null
+    }
     if (!form.depositValue.trim()) {
       setSaveError('Ingresa la seña abonada. Si no hubo seña, escribe 0.')
       return null
@@ -1015,6 +1328,10 @@ function App() {
       setCashError('Agrega al menos un producto antes de guardar la venta.')
       return
     }
+    if (!saleSellers.includes(saleForm.seller)) {
+      setCashError('Selecciona quién realizó la venta.')
+      return
+    }
     saleSubmissionLock.current = true
     const totalAmount = saleCartTotal
     const receivedAmount = parseAmount(salePaymentAmount)
@@ -1026,6 +1343,7 @@ function App() {
 
     let sale: Sale = {
       id: crypto.randomUUID(),
+      seller: saleForm.seller,
       productId: saleCart[0].productId,
       productName: getSaleDescription({ items: saleCart }),
       quantity: 1,
@@ -1501,7 +1819,7 @@ function App() {
   if (!isAuthenticated) return <div className="login-screen" onKeyDown={focusNextFieldOnEnter}><div className="login-visual"><img src={loginBackground} alt="Sastrería Vladimir" /><strong>SASTRERÍA<br />VLADIMIR</strong><span>ALQUILERES · CONTRATOS · ESTILO</span></div><div className="login-panel"><div className="login-logo">S</div><p className="eyebrow">SASTRERÍA VLADIMIR / ADMIN</p><h1>Acceso privado.</h1><p className="login-copy">Ingresa con tu cuenta administradora para gestionar contratos y documentos.</p><form onSubmit={(event) => void handleLogin(event)} className="login-form"><label>Correo electrónico<input autoFocus required type="email" autoComplete="username" value={login.email} onChange={(event) => setLogin({ ...login, email: event.target.value })} placeholder="admin@ejemplo.com" /></label><label>Contraseña<input required type="password" autoComplete="current-password" value={login.password} onChange={(event) => setLogin({ ...login, password: event.target.value })} placeholder="••••••••" /></label>{loginError && <p className="login-error" role="alert">{loginError}</p>}<button className="primary-button" type="submit" disabled={isLoggingIn || !firebaseEnabled || readLoginLock() > 0}>{isLoggingIn ? 'Ingresando...' : 'Entrar al sistema'} <span>↗</span></button>{!firebaseEnabled && <p className="login-error" role="alert">Firebase no está configurado. No es posible iniciar sesión.</p>}</form><small className="login-hint">Autenticación segura administrada por Firebase.</small></div></div>
 
   return <div className="app-shell" onKeyDown={focusNextFieldOnEnter}>
-    <header className="topbar"><button className="brand" aria-label="Volver al inicio" title="Volver al inicio" onClick={() => navigateTo('home')}><span className="brand-mark brand-thimble" aria-hidden="true"><span className="brand-thimble-rim" /></span><span>SASTRERÍA<br /><strong>CONTROL</strong></span></button><div className="topbar-actions"><div className="status"><span className="status-dot" /><strong className="status-mode">{firebaseEnabled ? 'MODO FIREBASE' : 'MODO SIN CONEXIÓN'}</strong><span className="status-separator">·</span><span className="status-detail">{firebaseEnabled ? 'DATOS SINCRONIZADOS CON FIREBASE' : 'DOCUMENTOS LOCALES · PRIVADOS'}</span></div><button className="header-nav-button" onClick={() => navigateTo('clients')}>Clientes</button><button className="header-nav-button" onClick={() => navigateTo('collections')}>Saldos pendientes</button><button className="logout-button" onClick={() => void handleLogout()}>Cerrar sesión</button></div></header>
+    <header className="topbar"><button className="brand" aria-label="Volver al inicio" title="Volver al inicio" onClick={() => navigateTo('home')}><span className="brand-mark brand-thimble" aria-hidden="true"><span className="brand-thimble-rim" /></span><span>SASTRERÍA<br /><strong>CONTROL</strong></span></button><div className="topbar-actions"><div className="status"><span className="status-dot" /><strong className="status-mode">{firebaseEnabled ? 'MODO FIREBASE' : 'MODO SIN CONEXIÓN'}</strong><span className="status-separator">·</span><span className="status-detail">{firebaseEnabled ? 'DATOS SINCRONIZADOS CON FIREBASE' : 'DOCUMENTOS LOCALES · PRIVADOS'}</span></div><button className="header-nav-button" onClick={() => navigateTo('clients')}>Clientes</button><button className="header-nav-button" onClick={() => navigateTo('collections')}>Saldos pendientes</button><button className="header-nav-button" onClick={() => void openSalesTotals()}>Ventas Totales</button><button className="logout-button" onClick={() => void handleLogout()}>Cerrar sesión</button></div></header>
     <main className={isPageLoading ? 'page-shell is-loading' : 'page-shell'}>
       {isPageLoading && <div className="page-loader" role="status" aria-live="polite" aria-busy="true" aria-label="Cargando"><span className="page-loader-spinner" aria-hidden="true" /></div>}
       {businessDataStatus === 'loading' && <p role="status">Sincronizando contratos y datos con Firebase...</p>}
@@ -1530,6 +1848,7 @@ function App() {
 
       {view === 'form' && <section className="workspace"><div className="workspace-heading"><div><p className="eyebrow">CONTRATO {formatContractNumber(contractNumber)}{step > 1 ? ` / PASO 0${step}` : ''}</p><h2>{step === 1 ? 'Datos del arrendatario' : 'Artículos y valor'}</h2></div><button className="text-button" onClick={() => navigateTo('home')}>Cerrar ×</button></div><div className="progress"><span className="active" /><span className={step >= 2 ? 'active' : ''} /></div><div className="form-card"><form onSubmit={(event) => { event.preventDefault(); if (step < 2) setStep(step + 1); else void finishContract() }}><div className="field-grid">
         {step === 1 && <>
+          <label>Vendedor<select required value={form.seller} onChange={(event) => update('seller', event.target.value)}><option value="">Selecciona un vendedor</option>{saleSellers.map((seller) => <option key={seller} value={seller}>{seller}</option>)}</select></label>
           <label>CI<input required aria-label="CI" value={form.document} onChange={(event) => updateDocument(event.target.value)} onBlur={() => void lookupClient()} placeholder="Ingrese CI" autoComplete="off" />
             {!firebaseEnabled && <small>La búsqueda de clientes requiere Firebase. Puedes completar los datos manualmente.</small>}
             {clientLookupStatus === 'loading' && <small role="status">Buscando cliente...</small>}
@@ -1563,6 +1882,7 @@ function App() {
         {saleSuccess && <p className="sale-success" role="status">{saleSuccess}</p>}
         {cashSessionStatus === 'closed' ? <div className="cash-card full-width"><h3>Caja cerrada</h3><p>Abre una caja antes de registrar ventas.</p><button className="primary-button" onClick={() => { setOpeningBalanceInput(''); setCashSessionStatus('missing') }}>Abrir caja para vender <span>↗</span></button></div> : <div className="cash-grid sales-only">
           <form className="cash-card" onSubmit={(event) => void handleSaleSubmit(event)} onChange={() => setSaleSuccess('')}>
+            <label>Vendedor<select required value={saleForm.seller} onChange={(event) => setSaleForm({ ...saleForm, seller: event.target.value })}><option value="">Selecciona un vendedor</option>{saleSellers.map((seller) => <option key={seller} value={seller}>{seller}</option>)}</select></label>
             <label>CI del comprador<input required value={saleForm.customerDocument} onChange={(event) => { saleClientLookupSequence.current += 1; setSaleClientLookupStatus('idle'); setSaleForm({ ...saleForm, customerDocument: event.target.value, customer: '', customerPhone: '', customerAddress: '' }) }} onBlur={() => void lookupSaleClient()} placeholder="Ingrese CI" autoComplete="off" />{saleClientLookupStatus === 'loading' && <small role="status">Buscando en Firebase...</small>}{saleClientLookupStatus === 'found' && <small role="status">Cliente encontrado en Firebase.</small>}{saleClientLookupStatus === 'not-found' && <small role="status">Cliente nuevo; quedará registrado al guardar la venta.</small>}{saleClientLookupStatus === 'error' && <small role="alert">No se pudo consultar Firebase. Verifica la conexión.</small>}</label>
             <label>Nombre del comprador<input required value={saleForm.customer} onChange={(event) => setSaleForm({ ...saleForm, customer: event.target.value.toLocaleUpperCase('es') })} placeholder="Nombre y apellido" />{saleClientLookupStatus === 'not-found' && <small>Se guardará en el directorio junto con la venta.</small>}</label>
             {saleClientLookupStatus === 'not-found' && <>
@@ -1587,6 +1907,42 @@ function App() {
             <button type="submit" className="primary-button" disabled={isSavingSale || saleCart.length === 0}>{isSavingSale ? 'Guardando...' : 'Guardar venta y recibo'} <span>↗</span></button>
           </form>
         </div>}
+      </section>}
+
+      {view === 'salesTotals' && <section className="workspace">
+        <div className="workspace-heading"><div><p className="eyebrow">RESUMEN DE VENTAS</p><h2>Ventas Totales</h2></div><button className="text-button" onClick={() => navigateTo('home')}>Cerrar ×</button></div>
+        {salesTotalsAccessStatus === 'loading' && <div className="cash-card full-width"><p role="status">Consultando el código de acceso...</p></div>}
+        {salesTotalsAccessStatus === 'error' && <div className="cash-card full-width"><p className="login-error" role="alert">{salesTotalsPinError}</p><button className="secondary-button" onClick={() => void openSalesTotals()}>Reintentar</button></div>}
+        {(salesTotalsAccessStatus === 'setup' || salesTotalsAccessStatus === 'locked') && <div className="cash-card full-width sales-totals-access">
+          <h3>{salesTotalsAccessStatus === 'setup' ? isChangingSalesTotalsPin ? 'Cambiar código' : 'Crear código de acceso' : 'Ingresa tu código'}</h3>
+          <p>{salesTotalsAccessStatus === 'setup' && !isChangingSalesTotalsPin ? 'Crea un código de 4 a 8 números. Lo usarás cada vez que abras este apartado.' : 'Escribe el código para consultar los totales y el detalle de ventas.'}</p>
+          <p className="sales-totals-notice">Este código solo bloquea la pantalla del apartado; no restringe por sí solo el acceso a los datos en Firebase.</p>
+          <form onSubmit={(event) => void handleSalesTotalsPinSubmit(event)}>
+            <label>{salesTotalsAccessStatus === 'setup' ? 'Nuevo código (4 a 8 números)' : 'Código de acceso'}<input autoFocus required type="password" inputMode="numeric" pattern="\d{4,8}" maxLength={8} autoComplete="off" value={salesTotalsPin} onChange={(event) => setSalesTotalsPin(event.target.value.replace(/\D/g, '').slice(0, 8))} /></label>
+            {salesTotalsAccessStatus === 'setup' && <label>Repite el código<input required type="password" inputMode="numeric" pattern="\d{4,8}" maxLength={8} autoComplete="off" value={salesTotalsPinConfirmation} onChange={(event) => setSalesTotalsPinConfirmation(event.target.value.replace(/\D/g, '').slice(0, 8))} /></label>}
+            {salesTotalsPinError && <p className="login-error" role="alert">{salesTotalsPinError}</p>}
+            <div className="cash-modal-actions"><button type="button" className="secondary-button" onClick={() => navigateTo('home')}>Cancelar</button><button type="submit" className="primary-button">{salesTotalsAccessStatus === 'setup' ? 'Guardar código' : 'Ver ventas'}</button></div>
+          </form>
+        </div>}
+        {salesTotalsAccessStatus === 'unlocked' && <>
+          <div className="history-toolbar sales-totals-filters">
+            <label>Mes<input type="month" value={salesTotalsMonth} onChange={(event) => setSalesTotalsMonth(event.target.value)} /></label>
+            <label>Vendedor<select value={salesTotalsSellerFilter} onChange={(event) => setSalesTotalsSellerFilter(event.target.value)}><option>Todos</option>{saleSellers.map((seller) => <option key={seller}>{seller}</option>)}<option>Sin vendedor registrado</option></select></label>
+            <span className="history-summary">{salesTotalsSummary.totalSales} ventas · {salesTotalsSummary.totalContracts} contratos · {new Intl.DateTimeFormat('es-PY', { month: 'long', year: 'numeric' }).format(new Date(`${salesTotalsMonth}-01T12:00:00`))}</span>
+          </div>
+          <div className="stats-grid sales-totals-grid">
+            {Object.entries(salesTotalsSummary.totalsBySeller).map(([seller, summary]) => <article className="cash-card sales-total-card" key={seller}><span>{seller}</span><strong>{guarani(summary.total)}</strong><small>{summary.salesCount} {summary.salesCount === 1 ? 'venta' : 'ventas'} · {summary.contractsCount} {summary.contractsCount === 1 ? 'contrato' : 'contratos'}</small></article>)}
+            <article className="cash-card sales-total-card sales-grand-total"><span>Total del mes</span><strong>{guarani(salesTotalsSummary.totalRevenue)}</strong><small>{salesTotalsSummary.totalSales} ventas · {salesTotalsSummary.totalContracts} contratos</small></article>
+          </div>
+          <div className="sales-report-actions">
+            <button type="button" className="secondary-button" disabled={isGeneratingMonthlyPdf} onClick={() => void downloadMonthlySalesReport()}>{isGeneratingMonthlyPdf ? 'Generando PDF...' : 'Descargar resumen mensual PDF'}</button>
+            {monthlyPdfError && <p className="login-error" role="alert">{monthlyPdfError}</p>}
+          </div>
+          <div className="cash-card full-width sales-totals-detail">
+            <div className="withdrawal-list-heading"><h3>Detalle de ventas y contratos</h3><button type="button" className="text-button" onClick={() => { setIsChangingSalesTotalsPin(true); setSalesTotalsPin(''); setSalesTotalsPinConfirmation(''); setSalesTotalsPinError(''); setSalesTotalsAccessStatus('setup') }}>Cambiar código</button></div>
+            {filteredMonthlyEntries.length === 0 ? <p className="cash-empty">No hay ventas ni contratos para este mes y vendedor.</p> : <div className="sales-list">{filteredMonthlyEntries.map((entry) => <article className="sale-row total-sale-row" key={entry.id}><span><strong>{entry.seller} · {entry.customer}</strong><small>{entry.kind} · {entry.reference} · {entry.description}</small></span><span>{formatDateTime24(entry.occurredAt)}</span><strong>{guarani(entry.amount)}</strong></article>)}</div>}
+          </div>
+        </>}
       </section>}
 
       {view === 'collections' && <section className="workspace">
@@ -1628,7 +1984,7 @@ function App() {
       </section>}
 
       {view === 'history' && <section className="workspace"><div className="workspace-heading"><div><p className="eyebrow">ARCHIVO / {contracts.length} DOCUMENTOS</p><h2>Contratos guardados</h2></div><button className="primary-button compact" onClick={startNew}>＋ Nuevo</button></div><div className="history-toolbar"><input className="search-input" value={searchTerm} onChange={(event) => setSearchTerm(event.target.value)} placeholder="Buscar por cliente, CI o artículo" /><span className="history-summary">{filteredContracts.length} resultados</span></div>{contracts.length === 0 ? <div className="empty-state"><span>◌</span><h3>Aún no hay contratos</h3><p>Tu archivo aparecerá aquí después de guardar el primero.</p><button className="secondary-button" onClick={startNew}>Crear primer contrato</button></div> : <div className="history-list">{filteredContracts.map((contract, index) => <div className="history-row" key={contract.id}><button type="button" className="history-main" onClick={() => { setForm(contract); navigateTo('review') }}><span className="row-number">{formatContractNumber(contract.contractNumber || index + 1)}</span><span><strong>{contract.tenant}</strong><small>{contract.suit || 'Sin traje'} · {money(contract.totalValue)} · {formatDateTime24(contract.createdAt)}</small></span><span className="row-status">GUARDADO</span><span>↗</span></button><button type="button" className="delete-button" onClick={() => deleteContract(contract.id)}>Eliminar</button></div>)}</div>}{filteredContracts.length === 0 && contracts.length > 0 && <div className="empty-state compact-empty"><span>⌕</span><h3>No hay coincidencias</h3><p>Prueba otra palabra clave o limpia la búsqueda.</p><button className="secondary-button" onClick={() => setSearchTerm('')}>Ver todos</button></div>}</section>}
-      {pdfPreview && <div className="cash-modal-backdrop" role="dialog" aria-modal="true" aria-label={`Vista previa del ${pdfPreview.kind}`}><section className={`pdf-preview-modal pdf-preview-${pdfPreview.kind}`}><div className="pdf-preview-bar"><strong>Vista previa del {pdfPreview.kind} · {pdfPreview.kind === 'recibo' ? '21 × 14 cm' : 'A4'}</strong><div className="pdf-preview-actions"><button type="button" className="primary-button" onClick={printPdfPreview} disabled={!pdfPagesReady}>Imprimir A4</button><a className="secondary-button" href={pdfPreview.url} download={pdfPreview.filename}>Descargar PDF</a><a className="secondary-button" href={pdfPreview.url} target="_blank" rel="noopener noreferrer">Abrir PDF</a><button type="button" className="secondary-button" onClick={closePdfPreview}>Cerrar ×</button></div></div><PdfPages key={pdfPreview.url} url={pdfPreview.url} kind={pdfPreview.kind} onReady={setPdfPagesReady} /></section></div>}
+      {pdfPreview && <div className="cash-modal-backdrop" role="dialog" aria-modal="true" aria-label={`Vista previa del ${pdfPreview.kind}`}><section className={`pdf-preview-modal pdf-preview-${pdfPreview.kind}`}><div className="pdf-preview-bar"><strong>Vista previa del {pdfPreview.kind} · {pdfPreview.kind === 'recibo' ? '21 × 14 cm · A4 horizontal' : 'A4'}</strong><div className="pdf-preview-actions"><button type="button" className="primary-button" onClick={printPdfPreview} disabled={!pdfPagesReady}>{pdfPreview.kind === 'recibo' ? 'Imprimir A4 horizontal' : 'Imprimir A4'}</button><a className="secondary-button" href={pdfPreview.url} download={pdfPreview.filename}>Descargar PDF</a><a className="secondary-button" href={pdfPreview.url} target="_blank" rel="noopener noreferrer">Abrir PDF</a><button type="button" className="secondary-button" onClick={closePdfPreview}>Cerrar ×</button></div></div><PdfPages key={pdfPreview.url} url={pdfPreview.url} kind={pdfPreview.kind} onReady={setPdfPagesReady} /></section></div>}
       {isAuthenticated && cashSessionStatus !== 'open' && cashSessionStatus !== 'closed' && <div className="cash-modal-backdrop"><section className="cash-modal" role="dialog" aria-modal="true" aria-labelledby="open-cash-title">
         <p className="eyebrow">NUEVA APERTURA DE CAJA / {dateLabel.toUpperCase()}</p>
         {cashSessionStatus === 'checking' ? <><h2 id="open-cash-title">Consultando caja</h2><p>Verificando la caja abierta en {firebaseEnabled ? 'Firebase' : 'este dispositivo'}...</p></> : cashSessionStatus === 'error' ? <><h2 id="open-cash-title">No se pudo consultar</h2><p>{cashError || 'Verifica tu conexión y los permisos de Firebase.'}</p><div className="cash-modal-actions"><button className="secondary-button" onClick={() => { setCashSessionStatus('checking'); void loadDailyCashSession(cashDateKey).then((session) => { setDailyCashSession(session); setCashSessionStatus(session?.status || 'missing'); setCashError('') }).catch((error) => { setCashSessionStatus('error'); setCashError(error instanceof Error ? error.message : 'No se pudo consultar Firebase.') }) }}>Reintentar</button><button className="text-button" onClick={() => void handleLogout()}>Cerrar sesión</button></div></> : <><h2 id="open-cash-title">Apertura de caja</h2><p>Ingresa el fondo inicial para abrir la caja. La caja permanecerá abierta aunque cambie el día y solo se cerrará cuando la cierres manualmente.</p><form onSubmit={(event) => void handleOpenCash(event)}><label>Monto de apertura (GS.)<input autoFocus required type="text" inputMode="numeric" value={formatGsInput(openingBalanceInput)} onChange={(event) => setOpeningBalanceInput(event.target.value.replace(/\D/g, ''))} placeholder="Ej. 500.000" /></label>{cashError && <p className="login-error" role="alert">{cashError}</p>}<button type="submit" className="primary-button" disabled={isOpeningCash}>{isOpeningCash ? 'Abriendo...' : 'Abrir caja'} <span>↗</span></button></form></>}
