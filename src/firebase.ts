@@ -1,6 +1,6 @@
 import { getApps, initializeApp } from 'firebase/app'
 import { getAuth, onAuthStateChanged, signInWithEmailAndPassword, signOut as firebaseSignOut, type Unsubscribe } from 'firebase/auth'
-import { collection, doc, getDoc, getDocs, getFirestore, query, runTransaction, setDoc, where, writeBatch } from 'firebase/firestore'
+import { collection, doc, getDoc, getDocs, getFirestore, limit, orderBy, query, runTransaction, setDoc, where, writeBatch } from 'firebase/firestore'
 import { parseAmount } from './money.js'
 import { getSaleBalance, getSaleDescription, getSaleTotal, type SalePayment, type SaleRecord } from './sales.js'
 
@@ -169,6 +169,33 @@ export async function loadDailyCashSession(dateKey: string): Promise<DailyCashSe
   })
   if (activeSession) cacheCashSession(activeSession)
   return activeSession
+}
+
+export async function loadLatestClosedCashSession(): Promise<DailyCashSession | null> {
+  if (!firestore) {
+    return getCachedCashSessions()
+      .filter((session) => session.status === 'closed' && session.closedAt)
+      .sort((first, second) => (second.closedAt || '').localeCompare(first.closedAt || ''))[0] || null
+  }
+
+  const snapshot = await getDocs(query(collection(firestore, 'cajas'), orderBy('closedAt', 'desc'), limit(1)))
+  if (snapshot.empty) return null
+  const session = { ...snapshot.docs[0].data(), id: snapshot.docs[0].id } as DailyCashSession
+  if (session.status !== 'closed') throw new Error('La última caja cerrada contiene datos inválidos.')
+  cacheCashSession(session)
+  return session
+}
+
+export async function loadCashSessionsForDisplay(dateKey: string): Promise<{ session: DailyCashSession | null; latestClosed: DailyCashSession | null; warning: string }> {
+  const active = await loadDailyCashSession(dateKey)
+  try {
+    const latestClosed = await loadLatestClosedCashSession()
+    return { session: active || latestClosed, latestClosed, warning: '' }
+  } catch (error) {
+    if (!active) throw error
+    const detail = error instanceof Error ? error.message : 'Error desconocido.'
+    return { session: active, latestClosed: null, warning: `No se pudo consultar el último cierre: ${detail}` }
+  }
 }
 
 export async function openDailyCashSession(dateKey: string, openingBalance: number): Promise<DailyCashSession> {

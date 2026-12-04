@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
-import { closeDailyCashSession, firebaseEnabled, findClientByDocument, loadBusinessData, loadDailyCashSession, loadSalesTotalsPinHash, observeAuthentication, openDailyCashSession, recordCashWithdrawal, recordSalePaymentToFirestore, saveContractToFirestore, saveSaleToFirestore, saveSalesTotalsPinHash, signIn, signOut, renameClientInFirestore, type CashWithdrawal, type DailyCashSession } from './firebase'
+import { closeDailyCashSession, firebaseEnabled, findClientByDocument, loadBusinessData, loadCashSessionsForDisplay, loadSalesTotalsPinHash, observeAuthentication, openDailyCashSession, recordCashWithdrawal, recordSalePaymentToFirestore, saveContractToFirestore, saveSaleToFirestore, saveSalesTotalsPinHash, signIn, signOut, renameClientInFirestore, type CashWithdrawal, type DailyCashSession } from './firebase'
 import { filterContracts, summarizeContracts } from './contractInsights.js'
 import { buildCashCloseSummary, buildCashReconciliation, buildMonthlySellerSummary, defaultProducts, getLocalDateKey, getSaleBalance, getSaleDescription, getSalePaidAmount, getSaleTotal, paymentMethods, saleSellers, type SalePayment, type SaleProduct } from './sales.js'
 import { formatGuaraniDifference, parseAmount, roundAmount } from './money.js'
@@ -200,6 +200,7 @@ function App() {
   const [saleClientLookupStatus, setSaleClientLookupStatus] = useState<'idle' | 'loading' | 'found' | 'not-found' | 'error'>('idle')
   const [cashDateKey, setCashDateKey] = useState(() => getLocalDateKey())
   const [dailyCashSession, setDailyCashSession] = useState<DailyCashSession | null>(null)
+  const [latestClosedCashSession, setLatestClosedCashSession] = useState<DailyCashSession | null>(null)
   const [cashSessionStatus, setCashSessionStatus] = useState<'checking' | 'missing' | 'open' | 'closed' | 'error'>('checking')
   const [openingBalanceInput, setOpeningBalanceInput] = useState('')
   const [closingCashInput, setClosingCashInput] = useState('')
@@ -211,7 +212,7 @@ function App() {
   const [isCashWithdrawalDialogOpen, setIsCashWithdrawalDialogOpen] = useState(false)
   const [isSavingCashWithdrawal, setIsSavingCashWithdrawal] = useState(false)
   const [isSaving, setIsSaving] = useState(false)
-  const [pdfPreview, setPdfPreview] = useState<{ url: string; filename: string; kind: 'contrato' | 'recibo' } | null>(null)
+  const [pdfPreview, setPdfPreview] = useState<{ url: string; filename: string; kind: 'contrato' | 'recibo' | 'cierre' } | null>(null)
   const [pdfPagesReady, setPdfPagesReady] = useState(false)
   const [newArticle, setNewArticle] = useState('')
   const [printedContractNumber, setPrintedContractNumber] = useState<number | null>(null)
@@ -292,11 +293,12 @@ function App() {
     if (!isAuthenticated) return
     let cancelled = false
     setCashSessionStatus('checking')
-    void loadDailyCashSession(cashDateKey).then((session) => {
+    void loadCashSessionsForDisplay(cashDateKey).then(({ session, latestClosed, warning }) => {
       if (cancelled) return
+      setLatestClosedCashSession(latestClosed)
       setDailyCashSession(session)
       setCashSessionStatus(session?.status || 'missing')
-      setCashError('')
+      setCashError(warning)
     }).catch((error) => {
       if (cancelled) return
       setCashSessionStatus('error')
@@ -588,6 +590,12 @@ function App() {
     }
   }
   const downloadCashReport = async (session: DailyCashSession) => {
+    if (businessDataStatus !== 'ready') throw new Error('Espera a que termine la sincronización de los datos antes de generar el cierre.')
+    const cashReconciliation = buildCashReconciliation(sales, contracts, session.dateKey, session.id, session.sessionNumber)
+    if ((session.totalIncome !== undefined && session.totalIncome !== cashReconciliation.totalAmount)
+      || (session.totalsByMethod && paymentMethods.some((method) => session.totalsByMethod?.[method] !== cashReconciliation.totalsByMethod[method]))) {
+      throw new Error('Los movimientos disponibles no coinciden con los totales guardados al cerrar la caja. No se generó el PDF para evitar un informe incorrecto.')
+    }
     const { jsPDF } = await import('jspdf')
     const pdf = new jsPDF({ format: 'a4', unit: 'mm' })
     const left = 14
@@ -617,7 +625,8 @@ function App() {
       pdf.setTextColor(...gold)
       pdf.setFont('helvetica', 'bold')
       pdf.setFontSize(9)
-      pdf.text(dateLabel.toUpperCase(), right - 7, 37, { align: 'right' })
+      const reportDate = new Intl.DateTimeFormat('es-PY', { day: '2-digit', month: 'long', year: 'numeric' }).format(new Date(session.closedAt || session.openedAt))
+      pdf.text(reportDate.toUpperCase(), right - 7, 37, { align: 'right' })
       pdf.setFontSize(6.5)
       pdf.text(`APERTURA ${formatTime24(session.openedAt)} · CIERRE ${formatTime24(session.closedAt)}`, left + 36, 39)
       pdf.setTextColor(...ink)
@@ -823,7 +832,7 @@ function App() {
       pdf.text(`PÁGINA ${page} DE ${pageCount}`, right, 290, { align: 'right' })
     }
 
-    pdf.save(`cierre-caja-${cashDateKey}-caja-${session.sessionNumber}.pdf`)
+    openPdfPreview(pdf.output('blob'), `cierre-caja-${getLocalDateKey(session.closedAt || session.openedAt)}-caja-${session.sessionNumber}.pdf`, 'cierre')
   }
   const downloadMonthlySalesReport = async () => {
     setMonthlyPdfError('')
@@ -1064,10 +1073,11 @@ function App() {
     try {
       const session = await closeDailyCashSession(dailyCashSession, sessionData)
       setDailyCashSession(session)
+      setLatestClosedCashSession(session)
       setCashSessionStatus('closed')
       setIsClosingCashDialogOpen(false)
       setClosingCashInput('')
-      void downloadCashReport(session).catch(() => setCashError('La caja se cerró, pero no se pudo descargar el PDF.'))
+      void downloadCashReport(session).catch((error) => setCashError(`La caja se cerró, pero no se pudo generar el PDF. ${error instanceof Error ? error.message : 'Intenta nuevamente.'}`))
     } catch (error) {
       setCashError(error instanceof Error ? error.message : 'No se pudo cerrar la caja.')
     } finally {
@@ -1697,7 +1707,7 @@ function App() {
     const filename = `contrato-${String(contractId).padStart(7, '0')}.pdf`
     openPdfPreview(finalPdf.output('blob'), filename, 'contrato')
   }
-  const openPdfPreview = (blob: Blob, filename: string, kind: 'contrato' | 'recibo') => {
+  const openPdfPreview = (blob: Blob, filename: string, kind: 'contrato' | 'recibo' | 'cierre') => {
     const url = URL.createObjectURL(blob)
     setPdfPagesReady(false)
     setPdfPreview((current) => {
@@ -1970,9 +1980,9 @@ function App() {
       </section>}
 
       {view === 'cash' && <section className="workspace">
-        <div className="workspace-heading"><div><p className="eyebrow">CAJA / {dateLabel.toUpperCase()}</p><h2>Control de caja</h2><p className="cash-session-status">{cashSessionStatus === 'open' ? `CAJA N° ${dailyCashSession?.sessionNumber} ABIERTA ${formatTime24(dailyCashSession?.openedAt)} · SALDO INICIAL ${guarani(dailyCashSession?.openingBalance || 0)}` : 'CERRADA'}</p></div><div className="cash-heading-actions">{cashSessionStatus === 'open' && <button className="save-button" onClick={() => setIsClosingCashDialogOpen(true)}>Cerrar caja</button>}{cashSessionStatus === 'closed' && dailyCashSession && <button className="secondary-button" onClick={() => void downloadCashReport(dailyCashSession).catch(() => setCashError('No se pudo descargar el PDF del cierre.'))}>Descargar cierre PDF</button>}<button className="text-button" onClick={() => navigateTo('home')}>Cerrar ×</button></div></div>
+        <div className="workspace-heading"><div><p className="eyebrow">CAJA / {dateLabel.toUpperCase()}</p><h2>Control de caja</h2><p className="cash-session-status">{cashSessionStatus === 'open' ? `CAJA N° ${dailyCashSession?.sessionNumber} ABIERTA ${formatTime24(dailyCashSession?.openedAt)} · SALDO INICIAL ${guarani(dailyCashSession?.openingBalance || 0)}` : 'CERRADA'}</p></div><div className="cash-heading-actions">{cashSessionStatus === 'open' && <button className="save-button" onClick={() => setIsClosingCashDialogOpen(true)}>Cerrar caja</button>}{latestClosedCashSession && <button className="secondary-button" disabled={businessDataStatus !== 'ready'} onClick={() => { setCashError(''); void downloadCashReport(latestClosedCashSession).catch((error) => setCashError(error instanceof Error ? error.message : 'No se pudo generar el PDF del cierre.')) }}>Ver último cierre PDF</button>}<button className="text-button" onClick={() => navigateTo('home')}>Cerrar ×</button></div></div>
         {cashError && <p className="login-error" role="alert">{cashError}</p>}
-        {cashSessionStatus === 'closed' ? <div className="cash-card full-width"><h3>Caja N° {dailyCashSession?.sessionNumber} cerrada · {formatTime24(dailyCashSession?.closedAt)}</h3><p>El historial de ventas y movimientos de esta caja quedó archivado en el PDF. Los contratos de alquileres se conservan en su historial.</p><button className="primary-button" onClick={() => { setOpeningBalanceInput(''); setCashSessionStatus('missing') }}>Abrir otra caja hoy <span>↗</span></button></div> : <>
+        {cashSessionStatus === 'closed' ? <div className="cash-card full-width"><h3>Última caja cerrada · N° {dailyCashSession?.sessionNumber} · {formatDateTime24(dailyCashSession?.closedAt)}</h3><p>Puedes volver a ver y descargar el PDF del último cierre. Los contratos de alquileres se conservan en su historial.</p><button className="primary-button" onClick={() => { setOpeningBalanceInput(''); setCashSessionStatus('missing') }}>Abrir otra caja hoy <span>↗</span></button></div> : <>
           <div className="stats-grid cash-stats"><div className="stat-card"><span>Fondo inicial</span><strong>{guarani(dailyCashSession?.openingBalance || 0)}</strong></div><div className="stat-card"><span>Total ingresado</span><strong>{guarani(cashReconciliation.totalAmount)}</strong></div><div className="stat-card"><span>Retiros</span><strong>{guarani(totalCashWithdrawals)}</strong></div><div className="stat-card"><span>Efectivo esperado</span><strong>{guarani(expectedCash)}</strong></div></div>
           <div className="cash-card full-width">
             <h3>Movimientos de caja</h3>
@@ -1987,12 +1997,12 @@ function App() {
       {pdfPreview && <div className="cash-modal-backdrop" role="dialog" aria-modal="true" aria-label={`Vista previa del ${pdfPreview.kind}`}><section className={`pdf-preview-modal pdf-preview-${pdfPreview.kind}`}><div className="pdf-preview-bar"><strong>Vista previa del {pdfPreview.kind} · {pdfPreview.kind === 'recibo' ? '21 × 14 cm · A4 horizontal' : 'A4'}</strong><div className="pdf-preview-actions"><button type="button" className="primary-button" onClick={printPdfPreview} disabled={!pdfPagesReady}>{pdfPreview.kind === 'recibo' ? 'Imprimir A4 horizontal' : 'Imprimir A4'}</button><a className="secondary-button" href={pdfPreview.url} download={pdfPreview.filename}>Descargar PDF</a><a className="secondary-button" href={pdfPreview.url} target="_blank" rel="noopener noreferrer">Abrir PDF</a><button type="button" className="secondary-button" onClick={closePdfPreview}>Cerrar ×</button></div></div><PdfPages key={pdfPreview.url} url={pdfPreview.url} kind={pdfPreview.kind} onReady={setPdfPagesReady} /></section></div>}
       {isAuthenticated && cashSessionStatus !== 'open' && cashSessionStatus !== 'closed' && <div className="cash-modal-backdrop"><section className="cash-modal" role="dialog" aria-modal="true" aria-labelledby="open-cash-title">
         <p className="eyebrow">NUEVA APERTURA DE CAJA / {dateLabel.toUpperCase()}</p>
-        {cashSessionStatus === 'checking' ? <><h2 id="open-cash-title">Consultando caja</h2><p>Verificando la caja abierta en {firebaseEnabled ? 'Firebase' : 'este dispositivo'}...</p></> : cashSessionStatus === 'error' ? <><h2 id="open-cash-title">No se pudo consultar</h2><p>{cashError || 'Verifica tu conexión y los permisos de Firebase.'}</p><div className="cash-modal-actions"><button className="secondary-button" onClick={() => { setCashSessionStatus('checking'); void loadDailyCashSession(cashDateKey).then((session) => { setDailyCashSession(session); setCashSessionStatus(session?.status || 'missing'); setCashError('') }).catch((error) => { setCashSessionStatus('error'); setCashError(error instanceof Error ? error.message : 'No se pudo consultar Firebase.') }) }}>Reintentar</button><button className="text-button" onClick={() => void handleLogout()}>Cerrar sesión</button></div></> : <><h2 id="open-cash-title">Apertura de caja</h2><p>Ingresa el fondo inicial para abrir la caja. La caja permanecerá abierta aunque cambie el día y solo se cerrará cuando la cierres manualmente.</p><form onSubmit={(event) => void handleOpenCash(event)}><label>Monto de apertura (GS.)<input autoFocus required type="text" inputMode="numeric" value={formatGsInput(openingBalanceInput)} onChange={(event) => setOpeningBalanceInput(event.target.value.replace(/\D/g, ''))} placeholder="Ej. 500.000" /></label>{cashError && <p className="login-error" role="alert">{cashError}</p>}<button type="submit" className="primary-button" disabled={isOpeningCash}>{isOpeningCash ? 'Abriendo...' : 'Abrir caja'} <span>↗</span></button></form></>}
+        {cashSessionStatus === 'checking' ? <><h2 id="open-cash-title">Consultando caja</h2><p>Verificando la caja abierta en {firebaseEnabled ? 'Firebase' : 'este dispositivo'}...</p></> : cashSessionStatus === 'error' ? <><h2 id="open-cash-title">No se pudo consultar</h2><p>{cashError || 'Verifica tu conexión y los permisos de Firebase.'}</p><div className="cash-modal-actions"><button className="secondary-button" onClick={() => { setCashSessionStatus('checking'); void loadCashSessionsForDisplay(cashDateKey).then(({ session, latestClosed, warning }) => { setLatestClosedCashSession(latestClosed); setDailyCashSession(session); setCashSessionStatus(session?.status || 'missing'); setCashError(warning) }).catch((error) => { setCashSessionStatus('error'); setCashError(error instanceof Error ? error.message : 'No se pudo consultar Firebase.') }) }}>Reintentar</button><button className="text-button" onClick={() => void handleLogout()}>Cerrar sesión</button></div></> : <><h2 id="open-cash-title">Apertura de caja</h2><p>Ingresa el fondo inicial para abrir la caja. La caja permanecerá abierta aunque cambie el día y solo se cerrará cuando la cierres manualmente.</p><form onSubmit={(event) => void handleOpenCash(event)}><label>Monto de apertura (GS.)<input autoFocus required type="text" inputMode="numeric" value={formatGsInput(openingBalanceInput)} onChange={(event) => setOpeningBalanceInput(event.target.value.replace(/\D/g, ''))} placeholder="Ej. 500.000" /></label>{cashError && <p className="login-error" role="alert">{cashError}</p>}<button type="submit" className="primary-button" disabled={isOpeningCash}>{isOpeningCash ? 'Abriendo...' : 'Abrir caja'} <span>↗</span></button></form></>}
       </section></div>}
       {isClosingCashDialogOpen && <div className="cash-modal-backdrop"><section className="cash-modal" role="dialog" aria-modal="true" aria-labelledby="close-cash-title">
         <p className="eyebrow">CIERRE DE CAJA / {dateLabel.toUpperCase()}</p><h2 id="close-cash-title">Cuenta el efectivo</h2>
         <div className="cash-close-summary"><span>Fondo inicial<strong>{guarani(dailyCashSession?.openingBalance || 0)}</strong></span><span>Ingresos totales<strong>{guarani(cashReconciliation.totalAmount)}</strong></span><span>Retiros<strong>{guarani(totalCashWithdrawals)}</strong></span><span>Efectivo esperado<strong>{guarani(expectedCash)}</strong></span></div>
-        <form onSubmit={(event) => void handleCloseCash(event)}><label>Efectivo contado en caja (GS.)<input autoFocus required type="text" inputMode="numeric" value={formatGsInput(closingCashInput)} onChange={(event) => setClosingCashInput(event.target.value.replace(/\D/g, ''))} placeholder="Ej. 500.000" /></label><p className="cash-difference">Diferencia: <strong>{formatGuaraniDifference(cashCloseSummary.cashDifference)}</strong></p>{cashError && <p className="login-error" role="alert">{cashError}</p>}<div className="cash-modal-actions"><button type="button" className="secondary-button" onClick={() => setIsClosingCashDialogOpen(false)} disabled={isClosingCash}>Cancelar</button><button type="submit" className="save-button" disabled={isClosingCash}>{isClosingCash ? 'Cerrando...' : 'Cerrar caja y descargar PDF'}</button></div></form>
+        <form onSubmit={(event) => void handleCloseCash(event)}><label>Efectivo contado en caja (GS.)<input autoFocus required type="text" inputMode="numeric" value={formatGsInput(closingCashInput)} onChange={(event) => setClosingCashInput(event.target.value.replace(/\D/g, ''))} placeholder="Ej. 500.000" /></label><p className="cash-difference">Diferencia: <strong>{formatGuaraniDifference(cashCloseSummary.cashDifference)}</strong></p>{cashError && <p className="login-error" role="alert">{cashError}</p>}<div className="cash-modal-actions"><button type="button" className="secondary-button" onClick={() => setIsClosingCashDialogOpen(false)} disabled={isClosingCash}>Cancelar</button><button type="submit" className="save-button" disabled={isClosingCash}>{isClosingCash ? 'Cerrando...' : 'Cerrar caja y ver PDF'}</button></div></form>
       </section></div>}
       {isCashWithdrawalDialogOpen && <div className="cash-modal-backdrop"><section className="cash-modal" role="dialog" aria-modal="true" aria-labelledby="withdrawal-title">
         <p className="eyebrow">MOVIMIENTO DE CAJA / {dateLabel.toUpperCase()}</p><h2 id="withdrawal-title">Registrar retiro</h2>

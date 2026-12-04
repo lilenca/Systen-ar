@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
 
-export default function PdfPages({ url, kind, onReady }: { url: string; kind: 'contrato' | 'recibo'; onReady: (ready: boolean) => void }) {
+export default function PdfPages({ url, kind, onReady }: { url: string; kind: 'contrato' | 'recibo' | 'cierre'; onReady: (ready: boolean) => void }) {
   const containerRef = useRef<HTMLDivElement>(null)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(true)

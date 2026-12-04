@@ -551,17 +551,15 @@ textarea { min-height: 110px; resize: vertical; }
   @page contract-pdf { size: A4 portrait; margin: 0; }
   @page receipt-pdf { size: A4 landscape; margin: 0; }
   body:has(.pdf-preview-modal) { margin: 0; }
-  body:has(.pdf-preview-modal) * { visibility: hidden; }
-  body:has(.pdf-preview-modal) .pdf-preview-modal,
-  body:has(.pdf-preview-modal) .pdf-preview-content,
-  body:has(.pdf-preview-modal) .pdf-preview-pages,
-  body:has(.pdf-preview-modal) .pdf-preview-pages canvas { visibility: visible; }
-  body:has(.pdf-preview-modal) .cash-modal-backdrop { position: absolute; inset: 0; display: block; padding: 0; background: none; }
-  body:has(.pdf-preview-modal) .pdf-preview-modal { position: absolute; inset: 0; width: 100%; height: auto; display: block; border: 0; box-shadow: none; background: white; }
+  body:has(.pdf-preview-modal) .app-shell { min-height: 0; }
+  body:has(.pdf-preview-modal) .app-shell > :not(main) { display: none; }
+  body:has(.pdf-preview-modal) main > :not(:has(.pdf-preview-modal)) { display: none; }
+  body:has(.pdf-preview-modal) .cash-modal-backdrop:has(.pdf-preview-modal) { position: static; display: block; padding: 0; background: none; }
+  body:has(.pdf-preview-modal) .pdf-preview-modal { position: static; width: 100%; height: auto; display: block; border: 0; box-shadow: none; background: white; }
   body:has(.pdf-preview-modal) .pdf-preview-bar { display: none; }
   body:has(.pdf-preview-modal) .pdf-preview-content { overflow: visible; padding: 0; background: white; }
   body:has(.pdf-preview-modal) .pdf-preview-pages { display: block; }
-  body:has(.pdf-preview-modal) .pdf-preview-pages canvas { page: contract-pdf; width: 100%; height: auto; box-shadow: none; break-after: page; }
+  body:has(.pdf-preview-modal) .pdf-preview-pages canvas { page: contract-pdf; width: 210mm; max-width: none; height: 297mm; box-shadow: none; break-after: page; }
   body:has(.pdf-preview-recibo) .pdf-preview-pages canvas { page: receipt-pdf; width: 210mm; max-width: none; height: auto; }
   body:has(.pdf-preview-modal) .pdf-preview-pages canvas:last-child { break-after: auto; }
 }

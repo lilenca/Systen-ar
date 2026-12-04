@@ -4,6 +4,8 @@ Aplicación web en React + TypeScript + Vite para gestionar alquileres, contrato
 
 La caja permanece abierta al cambiar el día; se cierra únicamente cuando se usa la acción manual **Cerrar caja**. Los movimientos posteriores a medianoche siguen asociados a esa misma caja. Las cajas de días anteriores que quedaron abiertas con versiones antiguas no se reactivan automáticamente.
 
+Al cerrar la caja se muestra el PDF con opciones para imprimir, abrir o descargar. El último cierre puede volver a consultarse desde **Caja**, incluso después de recargar la aplicación o abrir otra caja. Si los movimientos disponibles ya no coinciden con los totales guardados al cerrar, la aplicación avisa y no genera un informe incorrecto.
+
 Los nombres de clientes se escriben y se guardan en mayúsculas en contratos, ventas y en el directorio de clientes.
 
 Al registrar un contrato, la seña abonada es obligatoria; si no hubo seña se debe ingresar `0`.
